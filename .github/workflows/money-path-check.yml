@@ -20,6 +20,11 @@ on:
         description: "The money-path-gate ref (sha/tag) the caller pinned — used to checkout the matching classifier."
         required: true
         type: string
+      status_context:
+        description: "Commit-status context name. Override during a parallel-run migration so the shared gate's status doesn't clobber an inline gate's. Default matches the inline gate's context."
+        required: false
+        type: string
+        default: "money-path: needs human review"
 
 permissions:
   contents: read
@@ -83,7 +88,7 @@ jobs:
               owner: context.repo.owner, repo: context.repo.repo,
               sha: context.payload.pull_request.head.sha,
               state: 'success',
-              context: 'money-path: needs human review',
+              context: ${{ toJSON(inputs.status_context) }},
               description: ('⚠ HUMAN REVIEW REQUIRED — ' + (reason || 'money-path change')).slice(0, 140),
             });
             try {
@@ -118,6 +123,6 @@ jobs:
               owner: context.repo.owner, repo: context.repo.repo,
               sha: context.payload.pull_request.head.sha,
               state: 'success',
-              context: 'money-path: needs human review',
+              context: ${{ toJSON(inputs.status_context) }},
               description: 'No money-path files changed',
             });
