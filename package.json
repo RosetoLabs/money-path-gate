@@ -1,0 +1,11 @@
+{
+  "name": "money-path-gate",
+  "version": "1.0.0",
+  "description": "Dropp shared money-path gate: classifier + reusable GitHub workflows. EDM-612. Agents prepare, humans merge; money-path always gets human review (G2).",
+  "type": "commonjs",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/**/*.test.mjs"
+  },
+  "license": "UNLICENSED"
+}
