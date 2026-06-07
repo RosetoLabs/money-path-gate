@@ -1,0 +1,123 @@
+name: Money-path check (reusable)
+
+# EDM-612 — reusable money-path pre-merge gate. Consumers call this via
+# `uses: RosetoLabs/money-path-gate/.github/workflows/money-path-check.yml@<sha>`
+# from a thin caller workflow triggered on pull_request.
+#
+# DETECTION / DETERRENCE, NOT PREVENTION (free plan has no branch protection):
+# posts a worded SUCCESS status + a needs-human-review label + a PR comment when
+# money-path files change. Never a `failure` status (that reads as a broken build).
+#
+# Runs in the CALLER's repo context: it reads the CALLER's .github/CODEOWNERS
+# (the per-repo MONEYPATH glob block) and the CALLER's changed files. The shared
+# CLASSIFIER is fetched by checking out THIS repo at the pinned ref the caller
+# used (gate_ref input). Fail-closed: anything not literal "false" => money-path.
+
+on:
+  workflow_call:
+    inputs:
+      gate_ref:
+        description: "The money-path-gate ref (sha/tag) the caller pinned — used to checkout the matching classifier."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  statuses: write
+
+jobs:
+  money-path-check:
+    name: Money-path human-review signal
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout caller repo (the code being gated)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout the shared gate at the pinned ref (the classifier)
+        uses: actions/checkout@v4
+        with:
+          repository: RosetoLabs/money-path-gate
+          ref: ${{ inputs.gate_ref }}
+          path: .money-path-gate
+
+      - name: Use Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Compute changed files vs base
+        run: |
+          BASE="origin/${{ github.base_ref }}"
+          git fetch origin "${{ github.base_ref }}" --depth=1 || true
+          CHANGED=$(git diff --name-only "$BASE"...HEAD || git diff --name-only "$BASE" HEAD)
+          echo "Changed files:"; echo "$CHANGED"
+          printf '%s\n' "$CHANGED" > /tmp/changed.txt
+
+      - name: Classify money-path (fail-closed)
+        id: classify
+        run: |
+          # --field mode: bare value, no JSON.parse-of-stdout (the HIGH fail-open
+          # the QA adversary found). Reads the CALLER's .github/CODEOWNERS (cwd is
+          # the caller checkout); classifier comes from the pinned shared checkout.
+          MP_RAW=$(node .money-path-gate/scripts/money-path-classifier.mjs --field moneyPath - < /tmp/changed.txt | tail -n1 | tr -d '[:space:]')
+          REASON=$(node .money-path-gate/scripts/money-path-classifier.mjs --field reason - < /tmp/changed.txt | tail -n1)
+          echo "classifier moneyPath raw: '$MP_RAW'"
+          if [ "$MP_RAW" = "false" ]; then
+            echo "money_path=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "money_path=true" >> "$GITHUB_OUTPUT"
+            [ "$MP_RAW" = "true" ] || REASON="FAIL-CLOSED: classifier returned unexpected value '$MP_RAW' — treating as money-path"
+          fi
+          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+
+      - name: Post signal + comment (money-path)
+        if: steps.classify.outputs.money_path == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const reason = ${{ toJSON(steps.classify.outputs.reason) }};
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner, repo: context.repo.repo,
+              sha: context.payload.pull_request.head.sha,
+              state: 'success',
+              context: 'money-path: needs human review',
+              description: ('⚠ HUMAN REVIEW REQUIRED — ' + (reason || 'money-path change')).slice(0, 140),
+            });
+            try {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                labels: ['needs-human-review'],
+              });
+            } catch (e) { core.warning('could not add label: ' + e.message); }
+            const marker = '<!-- money-path-check -->';
+            const body = `${marker}\n### 💰 Money-path change detected — human review required\n\n`
+              + `${reason}\n\n`
+              + `Per **EDM-612 / G2**, a Dropp roster member must dogfood + review this PR before merge. `
+              + `Add a \`dogfooded-by: <name>\` trailer to the merge commit so the post-merge auditor records the review.\n\n`
+              + `> ⚠️ On the free plan this is a **signal, not a hard block** — the merge button still works. A bypass is caught + alerted by the post-merge auditor.`;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.payload.pull_request.number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.payload.pull_request.number, body });
+            }
+
+      - name: Post status (clear — not money-path)
+        if: steps.classify.outputs.money_path == 'false'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner, repo: context.repo.repo,
+              sha: context.payload.pull_request.head.sha,
+              state: 'success',
+              context: 'money-path: needs human review',
+              description: 'No money-path files changed',
+            });

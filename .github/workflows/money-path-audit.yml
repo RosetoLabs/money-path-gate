@@ -1,0 +1,144 @@
+name: Money-path audit (reusable, post-merge)
+
+# EDM-612 — reusable post-merge backstop. Consumers call via
+# `uses: RosetoLabs/money-path-gate/.github/workflows/money-path-audit.yml@<sha>`
+# from a caller triggered on push to main. Alerts (Slack if configured + a
+# tracking issue) when a money-path change merged WITHOUT a `dogfooded-by:`
+# trailer, and flags new money-bearing dirs not yet in CODEOWNERS.
+
+on:
+  workflow_call:
+    inputs:
+      gate_ref:
+        description: "The money-path-gate ref the caller pinned."
+        required: true
+        type: string
+      new_dir_globs:
+        description: "Extended-regex for the caller's money-bearing dir roots (e.g. '^routes/[^/]+/' or '^src/(_redux|pages|components)/[^/]+/'). New dirs matching this but absent from the MONEYPATH block are flagged."
+        required: false
+        type: string
+        default: '^routes/[^/]+/'
+    secrets:
+      slack_webhook:
+        required: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    name: Audit merged money-path changes
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Checkout the shared gate at the pinned ref
+        uses: actions/checkout@v4
+        with:
+          repository: RosetoLabs/money-path-gate
+          ref: ${{ inputs.gate_ref }}
+          path: .money-path-gate
+
+      - name: Use Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Compute files in the merged commit
+        run: |
+          CHANGED=$(git diff --name-only HEAD~1 HEAD || git show --name-only --pretty=format: HEAD)
+          printf '%s\n' "$CHANGED" > /tmp/changed.txt
+          echo "Changed in merge:"; cat /tmp/changed.txt
+
+      - name: Classify (fail-closed)
+        id: classify
+        run: |
+          MP_RAW=$(node .money-path-gate/scripts/money-path-classifier.mjs --field moneyPath - < /tmp/changed.txt | tail -n1 | tr -d '[:space:]')
+          REASON=$(node .money-path-gate/scripts/money-path-classifier.mjs --field reason - < /tmp/changed.txt | tail -n1)
+          echo "classifier moneyPath raw: '$MP_RAW'"
+          if [ "$MP_RAW" = "false" ]; then
+            echo "money_path=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "money_path=true" >> "$GITHUB_OUTPUT"
+            [ "$MP_RAW" = "true" ] || REASON="FAIL-CLOSED: classifier returned '$MP_RAW' — treating as money-path"
+          fi
+          echo "reason=$REASON" >> "$GITHUB_OUTPUT"
+
+      - name: Audit for new money-bearing dirs not in CODEOWNERS
+        id: newdir
+        run: |
+          ADDED_DIRS=$(git diff --name-only --diff-filter=A HEAD~1 HEAD 2>/dev/null \
+            | grep -E '${{ inputs.new_dir_globs }}' \
+            | sed -E 's#^(([^/]+/){1,3}).*#\1#' | sort -u || true)
+          UNLISTED=""
+          for d in $ADDED_DIRS; do
+            if ! grep -qF "/$d" .github/CODEOWNERS 2>/dev/null && ! grep -qF "$d" .github/CODEOWNERS 2>/dev/null; then
+              UNLISTED="$UNLISTED $d"
+            fi
+          done
+          UNLISTED=$(echo "$UNLISTED" | xargs || true)
+          echo "new unlisted money-bearing dirs: '$UNLISTED'"
+          echo "unlisted=$UNLISTED" >> "$GITHUB_OUTPUT"
+
+      - name: Check for dogfooded-by trailer
+        id: trailer
+        run: |
+          MSG=$(git log -1 --pretty=%B HEAD)
+          if echo "$MSG" | grep -iqE '^[[:space:]]*dogfooded-by:[[:space:]]*\S'; then
+            echo "reviewed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "reviewed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Alert on un-reviewed money-path merge
+        if: steps.classify.outputs.money_path == 'true' && steps.trailer.outputs.reviewed == 'false'
+        env:
+          SLACK_WEBHOOK: ${{ secrets.slack_webhook }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const reason = ${{ toJSON(steps.classify.outputs.reason) }};
+            const sha = context.sha;
+            const url = `https://github.com/${context.repo.owner}/${context.repo.repo}/commit/${sha}`;
+            const title = `[money-path audit] Un-reviewed money-path merge ${sha.slice(0,7)}`;
+            const body = `## ⚠️ Money-path merged to \`main\` WITHOUT a recorded human review\n\n`
+              + `**Commit:** ${url}\n**Classifier:** ${reason}\n**Missing:** no \`dogfooded-by:\` trailer.\n\n`
+              + `Per **EDM-612 / G2**, every money-path change must be dogfooded + reviewed before merge.\n\n`
+              + `### Actions\n1. Confirm whether it was actually reviewed (trailer may be forgotten).\n`
+              + `2. If NOT: review post-hoc; assess revert risk.\n`
+              + `3. **EDM-612 "first auditor catch" trip-wire** — consider GitHub Team for real branch protection.`;
+            await github.rest.issues.create({
+              owner: context.repo.owner, repo: context.repo.repo, title, body, labels: ['money-path-audit'],
+            });
+            const hook = process.env.SLACK_WEBHOOK;
+            if (hook) {
+              const payload = { text: `:rotating_light: *Money-path merged without review* — ${url}\n${reason}\nNo \`dogfooded-by:\` trailer. Issue opened. (EDM-612 auditor)` };
+              await fetch(hook, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            } else {
+              core.warning('slack_webhook not provided — issue opened, no Slack alert.');
+            }
+
+      - name: Record reviewed money-path merge (metric)
+        if: steps.classify.outputs.money_path == 'true' && steps.trailer.outputs.reviewed == 'true'
+        run: echo "Money-path merge ${{ github.sha }} had a dogfooded-by trailer — OK, recorded."
+
+      - name: Alert on new unlisted money-bearing dir
+        if: steps.newdir.outputs.unlisted != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const dirs = ${{ toJSON(steps.newdir.outputs.unlisted) }};
+            const sha = context.sha;
+            const url = `https://github.com/${context.repo.owner}/${context.repo.repo}/commit/${sha}`;
+            await github.rest.issues.create({
+              owner: context.repo.owner, repo: context.repo.repo,
+              title: `[money-path audit] New dir(s) not in CODEOWNERS: ${dirs}`,
+              body: `## 🆕 New dir merged without a CODEOWNERS money-path entry\n\n`
+                + `**Commit:** ${url}\n**New dir(s):** \`${dirs}\`\n\n`
+                + `The classifier only flags paths in the MONEYPATH block. If any of these handle money, add them to \`.github/CODEOWNERS\`. If not, close this issue.`,
+              labels: ['money-path-audit'],
+            });

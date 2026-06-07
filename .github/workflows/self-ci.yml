@@ -1,0 +1,25 @@
+name: self-CI
+
+# The shared money-path gate tests ITSELF. A broken classifier here would break
+# every consumer's money gate, so this is a required check on this repo's main
+# before any release tag is cut (EDM-612 E4: gate-the-gate). Zero-dep node:test,
+# Node 20 for parity with the consumer repos (and node:test needs >=18).
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  test:
+    name: classifier test suite
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run tests
+        run: node --test test/**/*.test.mjs
