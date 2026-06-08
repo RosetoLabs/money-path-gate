@@ -4,6 +4,22 @@ All notable changes to the shared money-path gate. Consumers pin an exact tag
 (never `@main`); a bump is a deliberate, reviewed PR that the gate itself flags
 as money-path.
 
+## v1.2.1 — EDM-621 squash-merge trailer fix
+
+Fixes a HIGH the v1.2.0 auditor surfaced on itself: `parseDogfootedByTrailer`
+only accepted a `dogfooded-by:` trailer in the SINGLE final block, but GitHub
+squash-merge (Dropp's default) concatenates the squashed commits and appends its
+own `Co-authored-by:` block — so a legitimate trailer lands in a MIDDLE block and
+the auditor false-fired on every money-path squash merge (caught live when it
+opened a false "un-reviewed" issue on the very PR that shipped v1.2.0, #36).
+
+- Accept a well-formed `dogfooded-by:` trailer in ANY trailer block (a maximal
+  run of `Key: value` lines preceded by a blank line / message start), not only
+  the final one. Subject-line and prose-paragraph keywords STILL rejected — the
+  v1.2.0 bypass protection is preserved.
+- Tests 27 → 33 (added the exact PR #36 squash body + bypass regression guards).
+- Verified against the real live merge commit (55063fe4) — now reads reviewed.
+
 ## v1.2.0 — EDM-621 gate hardening
 
 Closes the 4 bypasses the EDM-612 QA adversary found on the gate's first shadow run.

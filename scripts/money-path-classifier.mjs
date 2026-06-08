@@ -171,9 +171,22 @@ export function isDirListedInMoneyBlock(dir, overridePath) {
  * in the LAST paragraph (trailer block) of the message, not the subject/body —
  * AND validates the value against the known roster.
  *
- * Mirror of `git interpret-trailers --parse` semantics, kept dependency-free:
- * the trailer block is the final contiguous run of `Key: value` lines at the
- * end of the message (after the last blank line), per Git's own definition.
+ * SQUASH-MERGE AWARE (EDM-621 v1.2.1): the original v1.2.0 rule only accepted
+ * a trailer in the SINGLE final block. But GitHub squash-merge concatenates the
+ * squashed commits' messages and appends its OWN `Co-authored-by:` block, so a
+ * legitimate `dogfooded-by:` ends up in a MIDDLE trailer block, never the last.
+ * The v1.2.0 auditor therefore false-fired on every money-path SQUASH merge (the
+ * default merge mode) — caught live when it opened a false "un-reviewed" issue on
+ * the very PR that shipped v1.2.0. Fix: accept a well-formed dogfooded-by trailer
+ * in ANY trailer block, while STILL rejecting it in the subject or a prose body
+ * (the bypass we closed in v1.2.0 stays closed).
+ *
+ * Definition used (dependency-free, squash-robust): a "trailer block" is any
+ * maximal contiguous run of trailer-form (`Key: value`) lines that is preceded
+ * by a blank line OR the start of the message. The subject line (line 0, not
+ * preceded by a blank) is never a trailer block. A run that contains any
+ * non-trailer (prose) line is not a trailer block. We collect every trailer
+ * block and look for dogfooded-by in any of them.
  *
  * @param {string} commitMsg - full commit message (subject + body + trailers)
  * @param {string[]} [roster] - allowed reviewer names (case-insensitive). If
@@ -183,29 +196,35 @@ export function isDirListedInMoneyBlock(dir, overridePath) {
 export function parseDogfootedByTrailer(commitMsg, roster) {
   const msg = String(commitMsg || '').replace(/\r\n/g, '\n');
   const lines = msg.split('\n');
-  // Find the final trailer block: walk from the end over contiguous lines that
-  // look like trailers (Key: value) or are blank-trailing; stop at the first
-  // non-trailer line. Git requires the block to be separated from the body by a
-  // blank line and to consist (mostly) of trailers — we take the trailing run.
-  let i = lines.length - 1;
-  while (i >= 0 && lines[i].trim() === '') i--; // skip trailing blanks
-  const trailerLines = [];
   const TRAILER_RE = /^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$/;
-  while (i >= 0) {
-    const line = lines[i];
-    if (line.trim() === '') break;           // blank => top of trailer block
-    if (!TRAILER_RE.test(line)) {            // a prose line => not in trailer block
-      // The trailer block must be a clean run of trailers. If we hit prose
-      // before any blank line, there is NO valid trailer block (the keyword,
-      // if any, was in the subject/body — the exact bypass we're closing).
-      trailerLines.length = 0;
-      break;
+
+  // Collect all trailer lines that live inside a valid trailer block. A block
+  // starts after a blank line (or at message start) and is a contiguous run of
+  // trailer-form lines; the run ends at the next blank line. A block is only
+  // valid if it does NOT start at line 0 (the subject is never a trailer) — i.e.
+  // it must be preceded by at least one blank line. This rejects a subject-line
+  // keyword and a prose paragraph, but accepts every mid-message trailer block a
+  // squash merge produces.
+  const trailerLines = [];
+  let idx = 0;
+  while (idx < lines.length) {
+    if (lines[idx].trim() === '') { idx++; continue; }
+    // start of a non-blank run at position `runStart`
+    const runStart = idx;
+    const run = [];
+    let allTrailers = true;
+    while (idx < lines.length && lines[idx].trim() !== '') {
+      if (!TRAILER_RE.test(lines[idx])) allTrailers = false;
+      run.push(lines[idx]);
+      idx++;
     }
-    trailerLines.unshift(line);
-    i--;
+    // A run is a trailer block iff: every line is trailer-form AND it does not
+    // begin at line 0 (must be separated from the subject/body by a blank line).
+    if (allTrailers && runStart > 0) {
+      trailerLines.push(...run);
+    }
   }
-  // Must be preceded by a blank line (i.e. not the subject line itself) unless
-  // the whole message is only trailers (i<0 means start-of-message reached).
+
   for (const line of trailerLines) {
     const m = line.match(TRAILER_RE);
     if (!m) continue;
@@ -223,7 +242,7 @@ export function parseDogfootedByTrailer(commitMsg, roster) {
     }
     return { reviewed: true, by: value, reason: `dogfooded-by trailer by ${value}` };
   }
-  return { reviewed: false, by: null, reason: 'no dogfooded-by git trailer in the final trailer block' };
+  return { reviewed: false, by: null, reason: 'no dogfooded-by git trailer in any trailer block' };
 }
 
 /**
