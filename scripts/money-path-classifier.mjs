@@ -122,6 +122,111 @@ export function matchesGlob(normalizedPath, glob) {
 }
 
 /**
+ * EDM-621 fix #2 — new-dir audit membership check.
+ *
+ * Decides whether a directory path is covered by the MONEYPATH block, using the
+ * SAME parser as classify() — NOT a raw `grep` over the whole CODEOWNERS file.
+ * The audit YAML previously did `grep -qF "$dir" .github/CODEOWNERS`, an
+ * UNANCHORED substring match over the ENTIRE file: a new money dir whose name
+ * happened to appear in a comment, or in the non-money auth/infra section, was
+ * treated as "listed" and the new-dir alert never fired — so a new money
+ * surface could merge unflagged AND unaudited (both compensating controls fail
+ * together). Here "listed" means: the dir matches a glob INSIDE the MONEYPATH
+ * block. A dir that appears elsewhere in CODEOWNERS is NOT listed.
+ *
+ * @param {string} dir - a directory path, e.g. "routes/refund/" (trailing / optional)
+ * @param {string} [overridePath] - explicit CODEOWNERS path (tests)
+ * @returns {{listed:boolean, failClosed:boolean, reason:string}}
+ *   failClosed=true when the block can't be parsed — caller should treat an
+ *   unparseable rulebook as "alert" (can't prove the dir is covered).
+ */
+export function isDirListedInMoneyBlock(dir, overridePath) {
+  const parsed = parseMoneyGlobs(overridePath);
+  if (!parsed.ok) {
+    return { listed: false, failClosed: true, reason: 'FAIL-CLOSED: ' + parsed.reason };
+  }
+  const d = normalize(dir);
+  // A dir is "listed" if it equals a money glob (dir form), is a prefix-child of
+  // one, or a money glob sits under it. We reuse matchesGlob both directions so
+  // "routes/payment/" listed covers a new "routes/payment/sub/" and vice-versa.
+  const dWithSlash = d.endsWith('/') ? d : d + '/';
+  for (const g of parsed.globs) {
+    const gNorm = normalize(g);
+    if (matchesGlob(d, gNorm)) return { listed: true, failClosed: false, reason: 'dir matches money glob ' + gNorm };
+    // money glob is a child of this dir (dir is an ancestor money root)
+    if (matchesGlob(gNorm.replace(/\/$/, ''), dWithSlash)) return { listed: true, failClosed: false, reason: 'money glob ' + gNorm + ' lives under ' + dWithSlash };
+    if (gNorm === dWithSlash || gNorm === d) return { listed: true, failClosed: false, reason: 'exact block entry ' + gNorm };
+  }
+  return { listed: false, failClosed: false, reason: 'dir ' + d + ' not covered by the MONEYPATH block' };
+}
+
+/**
+ * EDM-621 fix #1 — dogfooded-by trailer validation (anti-bypass).
+ *
+ * The audit YAML previously did `grep -iqE '^[[:space:]]*dogfooded-by:[[:space:]]*\S'`
+ * over the WHOLE commit message. That accepts a commit whose SUBJECT line is
+ * `dogfooded-by: x merged this` (keyword-as-subject + prose) and junk values
+ * like `dogfooded-by: .` (single char) as reviewed. A dev could satisfy the
+ * auditor without a real review. This requires it as an actual git TRAILER —
+ * in the LAST paragraph (trailer block) of the message, not the subject/body —
+ * AND validates the value against the known roster.
+ *
+ * Mirror of `git interpret-trailers --parse` semantics, kept dependency-free:
+ * the trailer block is the final contiguous run of `Key: value` lines at the
+ * end of the message (after the last blank line), per Git's own definition.
+ *
+ * @param {string} commitMsg - full commit message (subject + body + trailers)
+ * @param {string[]} [roster] - allowed reviewer names (case-insensitive). If
+ *   omitted/empty, any non-trivial (>=2 char) value passes — value-presence only.
+ * @returns {{reviewed:boolean, by:string|null, reason:string}}
+ */
+export function parseDogfootedByTrailer(commitMsg, roster) {
+  const msg = String(commitMsg || '').replace(/\r\n/g, '\n');
+  const lines = msg.split('\n');
+  // Find the final trailer block: walk from the end over contiguous lines that
+  // look like trailers (Key: value) or are blank-trailing; stop at the first
+  // non-trailer line. Git requires the block to be separated from the body by a
+  // blank line and to consist (mostly) of trailers — we take the trailing run.
+  let i = lines.length - 1;
+  while (i >= 0 && lines[i].trim() === '') i--; // skip trailing blanks
+  const trailerLines = [];
+  const TRAILER_RE = /^([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)$/;
+  while (i >= 0) {
+    const line = lines[i];
+    if (line.trim() === '') break;           // blank => top of trailer block
+    if (!TRAILER_RE.test(line)) {            // a prose line => not in trailer block
+      // The trailer block must be a clean run of trailers. If we hit prose
+      // before any blank line, there is NO valid trailer block (the keyword,
+      // if any, was in the subject/body — the exact bypass we're closing).
+      trailerLines.length = 0;
+      break;
+    }
+    trailerLines.unshift(line);
+    i--;
+  }
+  // Must be preceded by a blank line (i.e. not the subject line itself) unless
+  // the whole message is only trailers (i<0 means start-of-message reached).
+  for (const line of trailerLines) {
+    const m = line.match(TRAILER_RE);
+    if (!m) continue;
+    if (m[1].toLowerCase() !== 'dogfooded-by') continue;
+    const value = m[2].trim();
+    if (value.length < 2) {
+      return { reviewed: false, by: null, reason: `dogfooded-by trailer present but value '${value}' too short (need a real name)` };
+    }
+    if (roster && roster.length) {
+      const hit = roster.find((r) => r.toLowerCase() === value.toLowerCase());
+      if (!hit) {
+        return { reviewed: false, by: value, reason: `dogfooded-by '${value}' is not a known roster member` };
+      }
+      return { reviewed: true, by: hit, reason: `dogfooded-by trailer by roster member ${hit}` };
+    }
+    return { reviewed: true, by: value, reason: `dogfooded-by trailer by ${value}` };
+  }
+  return { reviewed: false, by: null, reason: 'no dogfooded-by git trailer in the final trailer block' };
+}
+
+/**
  * Classify a list of changed files.
  * @param {string[]} changedFiles
  * @param {string} [overridePath] - explicit CODEOWNERS path (tests)
@@ -178,6 +283,34 @@ function readStdin() {
 
 function main() {
   let args = process.argv.slice(2);
+
+  // EDM-621 subcommands for the audit YAML — keep ALL parsing logic in this one
+  // tested module (the bash reimplementation is exactly how fixes #1 and #2
+  // drifted apart). Each prints a single bare line for the Action to read.
+  //
+  //   --dir-listed <dir>            -> "listed" | "unlisted" | "fail-closed"
+  //     reads cwd's .github/CODEOWNERS (the caller checkout), like classify().
+  //   --trailer-reviewed <roster>   -> "true" | "false"   (commit msg on stdin)
+  //     roster = comma-separated names; empty string => presence-only check.
+  const dl = args.indexOf('--dir-listed');
+  if (dl !== -1) {
+    const dir = args[dl + 1];
+    // Resolve CODEOWNERS the same way classify() does (cwd-based candidates).
+    let coPath = null;
+    for (const c of CODEOWNERS_CANDIDATES) { if (fs.existsSync(c)) { coPath = c; break; } }
+    const r = isDirListedInMoneyBlock(dir, coPath || undefined);
+    process.stdout.write((r.failClosed ? 'fail-closed' : (r.listed ? 'listed' : 'unlisted')) + '\n');
+    process.exit(0);
+  }
+  const tr = args.indexOf('--trailer-reviewed');
+  if (tr !== -1) {
+    const rosterArg = args[tr + 1] || '';
+    const roster = rosterArg.split(',').map((s) => s.trim()).filter(Boolean);
+    const msg = readStdin();
+    const r = parseDogfootedByTrailer(msg, roster);
+    process.stdout.write((r.reviewed ? 'true' : 'false') + '\n');
+    process.exit(0);
+  }
 
   // --field <key> mode: print ONLY the bare field value (true|false|<string>) on a
   // single line, nothing else. This is what CI Actions should use — it removes the

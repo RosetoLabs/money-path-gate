@@ -61,6 +61,25 @@ jobs:
           echo "Changed files:"; echo "$CHANGED"
           printf '%s\n' "$CHANGED" > /tmp/changed.txt
 
+      - name: Detect fork PR (EDM-621 fix #4)
+        id: fork
+        run: |
+          # Fork PRs get a READ-ONLY GITHUB_TOKEN: createCommitStatus / addLabels /
+          # createComment all silently fail, so the money-path signal never posts —
+          # weakest exactly when it matters most (first external contributor, the
+          # EDM-612 D1 trip-wire). We do NOT switch to pull_request_target (that
+          # would run with secrets against untrusted fork code — a worse hole on a
+          # payments business). Instead: detect the fork and emit a ::warning::
+          # annotation, which needs no write token and is always visible in checks.
+          # Policy: fork PRs touching money-path ALWAYS require manual human review.
+          HEAD_REPO="${{ github.event.pull_request.head.repo.full_name }}"
+          BASE_REPO="${{ github.repository }}"
+          if [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "is_fork=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_fork=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Classify money-path (fail-closed)
         id: classify
         run: |
@@ -78,8 +97,27 @@ jobs:
           fi
           echo "reason=$REASON" >> "$GITHUB_OUTPUT"
 
+      - name: Fork-PR money-path warning (EDM-621 fix #4 — token-free, always visible)
+        if: steps.classify.outputs.money_path == 'true' && steps.fork.outputs.is_fork == 'true'
+        run: |
+          REASON=${{ toJSON(steps.classify.outputs.reason) }}
+          # ::warning:: needs no write token, so it shows even on a read-only fork
+          # token where the status/label/comment below would silently no-op.
+          echo "::warning title=Money-path change on a FORK PR — mandatory manual review::This PR is from a fork; the auto-gate cannot post its status/label/comment (read-only token). Per EDM-621 fix #4, a Dropp roster member MUST manually money-path-review this PR before merge. ${REASON}"
+          {
+            echo "## ⚠️ Money-path change on a FORK PR"
+            echo ""
+            echo "This PR comes from a fork, so the money-path gate runs with a **read-only token** and cannot post its usual commit status / label / comment."
+            echo ""
+            echo "**Policy (EDM-621 fix #4):** fork PRs touching money-path **always require manual human review** — there is no auto-signal to rely on here."
+            echo ""
+            echo "Classifier: ${REASON}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Post signal + comment (money-path)
-        if: steps.classify.outputs.money_path == 'true'
+        # Skip on forks: the read-only fork token makes every write below fail.
+        # The fork case is handled by the always-visible warning step above.
+        if: steps.classify.outputs.money_path == 'true' && steps.fork.outputs.is_fork != 'true'
         uses: actions/github-script@v7
         with:
           script: |
