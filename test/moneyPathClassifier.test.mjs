@@ -182,3 +182,63 @@ test('trailer: coexists with other trailers in the block', () => {
 test('trailer: missing entirely is NOT reviewed', () => {
   assert.strictEqual(parseDogfootedByTrailer('feat: thing\n\njust a body', ROSTER).reviewed, false);
 });
+
+// ---- EDM-621 v1.2.1: squash-merge bodies (the live false-positive on PR #36) ----
+
+// The EXACT shape GitHub squash-merge produced on PR #36: 3 commits concatenated,
+// each with its own dogfooded-by trailer block, then GitHub appends its own
+// Co-authored-by block at the very end. dogfooded-by is in a MIDDLE block.
+const SQUASH_BODY = `EDM-621: bump money-path gate v1.1.0 -> v1.2.0 (4 hardening fixes) (#36)
+
+* chore(EDM-621): bump money-path gate pin v1.1.0 -> v1.2.0
+
+Adopts the 4 hardening fixes. Adds roster input.
+
+dogfooded-by: Bolu
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+
+* harden(EDM-621): SHA-pin the gate + dir-prefix self-governance
+
+Folds in the 2 residual holes the QA adversary found.
+
+dogfooded-by: Bolu
+
+Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
+
+---------
+
+Co-authored-by: Claude Opus 4.8 <noreply@anthropic.com>`;
+
+test('squash: dogfooded-by in a MIDDLE trailer block of a squash body IS reviewed (the PR #36 false-positive)', () => {
+  const r = parseDogfootedByTrailer(SQUASH_BODY, ROSTER);
+  assert.strictEqual(r.reviewed, true);
+  assert.strictEqual(r.by, 'Bolu');
+});
+
+test('squash: trailing GitHub Co-authored-by block does not shadow the dogfooded-by block', () => {
+  // Regression guard for the exact v1.2.0 bug: final block was Co-authored-by only.
+  assert.strictEqual(parseDogfootedByTrailer(SQUASH_BODY, []).reviewed, true);
+});
+
+test('squash: a squash body with NO dogfooded-by anywhere is NOT reviewed', () => {
+  const body = `feat: x (#9)\n\n* commit one\n\nbody\n\nCo-authored-by: Claude\n\n* commit two\n\nbody2\n\nCo-authored-by: Claude\n\n---------\n\nCo-authored-by: Claude`;
+  assert.strictEqual(parseDogfootedByTrailer(body, ROSTER).reviewed, false);
+});
+
+test('squash: subject-line keyword STILL rejected even amid multiple blocks (bypass stays closed)', () => {
+  const body = `dogfooded-by: x merged this (#9)\n\n* real commit\n\nbody\n\nCo-authored-by: Claude\n\n---------\n\nCo-authored-by: Claude`;
+  assert.strictEqual(parseDogfootedByTrailer(body, ROSTER).reviewed, false);
+});
+
+test('squash: keyword in a PROSE paragraph (not a clean trailer block) STILL rejected', () => {
+  const body = `feat: x (#9)\n\n* commit\n\nI think dogfooded-by: Bolu should look.\nmore prose on the next line\n\nCo-authored-by: Claude`;
+  // The run containing "dogfooded-by: Bolu" also contains the prose line, so it
+  // is not a clean trailer block -> rejected.
+  assert.strictEqual(parseDogfootedByTrailer(body, ROSTER).reviewed, false);
+});
+
+test('squash: non-roster name in a middle block still rejected', () => {
+  const body = `feat: x (#9)\n\n* commit\n\nbody\n\ndogfooded-by: Mallory\n\nCo-authored-by: Claude\n\n---------\n\nCo-authored-by: Claude`;
+  assert.strictEqual(parseDogfootedByTrailer(body, ROSTER).reviewed, false);
+});
