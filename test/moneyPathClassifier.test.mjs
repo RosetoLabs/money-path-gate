@@ -11,7 +11,7 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { classify, parseMoneyGlobs, matchesGlob, normalize } from '../scripts/money-path-classifier.mjs';
+import { classify, parseMoneyGlobs, matchesGlob, normalize, isDirListedInMoneyBlock, parseDogfootedByTrailer } from '../scripts/money-path-classifier.mjs';
 
 function fixture(contents) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'co-'));
@@ -87,4 +87,98 @@ test('normalize strips leading ./ and /', () => {
 test('field contract: classify returns clean boolean for the CLI --field to stringify', () => {
   assert.strictEqual(classify(['routes/payment/x.js'], fixture(GOOD)).moneyPath, true);
   assert.strictEqual(classify(['README.md'], fixture(GOOD)).moneyPath, false);
+});
+
+// ---- EDM-621 fix #2: new-dir audit membership (anchored to MONEYPATH block) ----
+
+test('dir-listed: a money dir in the block is listed', () => {
+  const r = isDirListedInMoneyBlock('routes/payment/', fixture(GOOD));
+  assert.strictEqual(r.listed, true);
+  assert.strictEqual(r.failClosed, false);
+});
+
+test('dir-listed: a NON-money dir (auth, outside the block) is NOT listed', () => {
+  // The whole bug: auth/ is in CODEOWNERS but OUTSIDE the MONEYPATH block.
+  // Raw `grep auth CODEOWNERS` would say "listed"; we must say unlisted.
+  assert.strictEqual(isDirListedInMoneyBlock('routes/auth/', fixture(GOOD)).listed, false);
+});
+
+test('dir-listed: a brand-new money dir not in CODEOWNERS at all is NOT listed', () => {
+  assert.strictEqual(isDirListedInMoneyBlock('routes/refund/', fixture(GOOD)).listed, false);
+});
+
+test('dir-listed: a name appearing only in a COMMENT is not a false match', () => {
+  const co = `* @R
+# MONEYPATH-START
+/routes/wallet/ @R
+# MONEYPATH-END
+# note: routes/refund/ is coming soon
+`;
+  // routes/refund/ appears as substring in a comment — unanchored grep would
+  // false-positive "listed"; block-scoped parse must say unlisted.
+  assert.strictEqual(isDirListedInMoneyBlock('routes/refund/', fixture(co)).listed, false);
+});
+
+test('dir-listed: trailing-slash insensitivity', () => {
+  assert.strictEqual(isDirListedInMoneyBlock('routes/payment', fixture(GOOD)).listed, true);
+  assert.strictEqual(isDirListedInMoneyBlock('routes/payment/', fixture(GOOD)).listed, true);
+});
+
+test('dir-listed: fail-closed when block unparseable', () => {
+  const r = isDirListedInMoneyBlock('routes/x/', fixture('* @R\n'));
+  assert.strictEqual(r.failClosed, true);
+  assert.strictEqual(r.listed, false);
+});
+
+// ---- EDM-621 fix #1: dogfooded-by trailer validation (anti-bypass) ----
+
+const ROSTER = ['Tunde', 'Uzo', 'Courage', 'Bolu'];
+
+test('trailer: a real trailer in the final block by a roster member is reviewed', () => {
+  const msg = 'feat: add refund route\n\nBody explaining the change.\n\ndogfooded-by: Tunde';
+  const r = parseDogfootedByTrailer(msg, ROSTER);
+  assert.strictEqual(r.reviewed, true);
+  assert.strictEqual(r.by, 'Tunde');
+});
+
+test('trailer BYPASS #1: keyword as SUBJECT line + prose is NOT reviewed', () => {
+  // The exact bypass: subject is "dogfooded-by: x merged this".
+  const msg = 'dogfooded-by: x merged this\n\nSome real body here.';
+  assert.strictEqual(parseDogfootedByTrailer(msg, ROSTER).reviewed, false);
+});
+
+test('trailer BYPASS #2: single-char junk value is NOT reviewed', () => {
+  const msg = 'feat: thing\n\ndogfooded-by: .';
+  assert.strictEqual(parseDogfootedByTrailer(msg, ROSTER).reviewed, false);
+});
+
+test('trailer: a value not on the roster is NOT reviewed', () => {
+  const msg = 'feat: thing\n\ndogfooded-by: Mallory';
+  const r = parseDogfootedByTrailer(msg, ROSTER);
+  assert.strictEqual(r.reviewed, false);
+  assert.strictEqual(r.by, 'Mallory');
+});
+
+test('trailer: keyword buried in the BODY (not the final trailer block) is NOT reviewed', () => {
+  const msg = 'feat: thing\n\nI think dogfooded-by: Tunde should review.\n\nMore prose after.';
+  assert.strictEqual(parseDogfootedByTrailer(msg, ROSTER).reviewed, false);
+});
+
+test('trailer: case-insensitive roster match', () => {
+  const msg = 'feat: thing\n\nDogfooded-By: bolu';
+  assert.strictEqual(parseDogfootedByTrailer(msg, ROSTER).reviewed, true);
+});
+
+test('trailer: presence-only mode (no roster) accepts a real name', () => {
+  const msg = 'feat: thing\n\ndogfooded-by: SomeContractor';
+  assert.strictEqual(parseDogfootedByTrailer(msg, []).reviewed, true);
+});
+
+test('trailer: coexists with other trailers in the block', () => {
+  const msg = 'feat: thing\n\nbody\n\nCo-authored-by: Claude\ndogfooded-by: Uzo';
+  assert.strictEqual(parseDogfootedByTrailer(msg, ROSTER).reviewed, true);
+});
+
+test('trailer: missing entirely is NOT reviewed', () => {
+  assert.strictEqual(parseDogfootedByTrailer('feat: thing\n\njust a body', ROSTER).reviewed, false);
 });

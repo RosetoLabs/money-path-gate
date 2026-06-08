@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: '^routes/[^/]+/'
+      roster:
+        description: "EDM-621 fix #1: comma-separated Dropp roster names a dogfooded-by trailer must match (e.g. 'Tunde,Uzo,Courage,Bolu'). Empty => presence-only (any real name)."
+        required: false
+        type: string
+        default: ''
     secrets:
       slack_webhook:
         required: false
@@ -71,12 +76,22 @@ jobs:
       - name: Audit for new money-bearing dirs not in CODEOWNERS
         id: newdir
         run: |
-          ADDED_DIRS=$(git diff --name-only --diff-filter=A HEAD~1 HEAD 2>/dev/null \
+          # EDM-621 fix #3: --diff-filter=ACR (was A only). A money dir created via
+          # `git mv` shows as a Rename (R), not Add (A); A-only never saw it. C =
+          # copy. So a `git mv routes/old routes/refund` is now audited.
+          # EDM-621 fix #2: membership is decided by the SHARED classifier's
+          # block-scoped parse (--dir-listed), NOT a raw unanchored grep over the
+          # whole CODEOWNERS file. A dir name appearing only in a comment or the
+          # non-money section no longer false-passes as "listed".
+          ADDED_DIRS=$(git diff --name-only --diff-filter=ACR HEAD~1 HEAD 2>/dev/null \
             | grep -E '${{ inputs.new_dir_globs }}' \
             | sed -E 's#^(([^/]+/){1,3}).*#\1#' | sort -u || true)
           UNLISTED=""
           for d in $ADDED_DIRS; do
-            if ! grep -qF "/$d" .github/CODEOWNERS 2>/dev/null && ! grep -qF "$d" .github/CODEOWNERS 2>/dev/null; then
+            STATE=$(node .money-path-gate/scripts/money-path-classifier.mjs --dir-listed "$d" | tail -n1 | tr -d '[:space:]')
+            # fail-closed: 'listed' is the ONLY value that suppresses the alert;
+            # 'unlisted' and 'fail-closed' both raise it (can't prove coverage).
+            if [ "$STATE" != "listed" ]; then
               UNLISTED="$UNLISTED $d"
             fi
           done
@@ -87,8 +102,14 @@ jobs:
       - name: Check for dogfooded-by trailer
         id: trailer
         run: |
-          MSG=$(git log -1 --pretty=%B HEAD)
-          if echo "$MSG" | grep -iqE '^[[:space:]]*dogfooded-by:[[:space:]]*\S'; then
+          # EDM-621 fix #1: validate dogfooded-by as a real git TRAILER (final
+          # trailer block), not a substring anywhere in the message, AND require
+          # the value to be a known roster member. Closes the subject-line-keyword
+          # and single-char-junk bypasses. Logic lives in the tested shared module.
+          REVIEWED=$(git log -1 --pretty=%B HEAD \
+            | node .money-path-gate/scripts/money-path-classifier.mjs --trailer-reviewed "${{ inputs.roster }}" \
+            | tail -n1 | tr -d '[:space:]')
+          if [ "$REVIEWED" = "true" ]; then
             echo "reviewed=true" >> "$GITHUB_OUTPUT"
           else
             echo "reviewed=false" >> "$GITHUB_OUTPUT"

@@ -46,12 +46,22 @@ jobs:
     with:
       gate_ref: <PINNED_SHA>
       new_dir_globs: '^routes/[^/]+/'   # backend; frontend uses '^src/(_redux|pages|components)/[^/]+/'
+      roster: 'Tunde,Uzo,Courage,Bolu'  # dogfooded-by trailer must match one of these (empty = presence-only)
     secrets:
       slack_webhook: ${{ secrets.SLACK_MONEYPATH_AUDIT_WEBHOOK_URL }}
     permissions:
       contents: read
       issues: write
 ```
+
+### Hardening (v1.2.0, EDM-621)
+
+The post-merge auditor and pre-merge check were hardened against 4 bypasses the QA adversary found on the gate's first shadow run:
+
+1. **Trailer bypass** — `dogfooded-by:` is now validated as a real git *trailer* in the final trailer block (not a substring anywhere in the message) **and** the value must match the `roster` input. A subject line like `dogfooded-by: x merged this` or a junk value `dogfooded-by: .` no longer counts as reviewed.
+2. **Unanchored new-dir grep** — new-dir membership is decided by the shared classifier's MONEYPATH-block parse (`--dir-listed`), not a raw `grep` over the whole CODEOWNERS file. A dir name appearing only in a comment or the non-money section no longer false-passes as "listed."
+3. **Rename miss** — the new-dir audit uses `--diff-filter=ACR` (was `A`-only), so a money dir created via `git mv` is audited.
+4. **Fork PR** — fork PRs run with a read-only token, so the status/label/comment writes silently fail. The check now detects forks and emits an always-visible `::warning::` + job-summary stating fork money-path PRs **always require manual review**. It deliberately does **not** switch to `pull_request_target` (running with secrets against untrusted fork code is a worse hole on a payments business).
 
 3. **Migrate safely (never a dark-gate window):** add the caller workflow *alongside* the existing inline gate, verify on a test money-path PR that it fires the same signal, THEN remove the inline workflow. One repo verified before the next.
 
