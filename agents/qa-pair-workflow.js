@@ -19,31 +19,26 @@ export const meta = {
 // args = { repo, prNumber, previewUrl?, changedFiles?, priorReportsText? }
 // ─────────────────────────────────────────────────────────────────────────────
 
-// args binds when the Workflow tool's `args` field is set. As a self-demonstrating
-// fallback (so a bare run still exercises the real pair, not just the fail-closed
-// guard), default to a known recent backend PR. A real Routine always passes args
-// from the GitHub-PR trigger. Fail-closed still applies if prNumber is explicitly
-// null/0.
-const DEFAULT_TARGET = {
-  repo: 'RosetoLabs/dropp-backend',
-  prNumber: 24,
-  previewUrl: null,
-  changedFiles: [
-    '.github/CODEOWNERS',
-    '.github/scripts/money-path-classifier.js',
-    '.github/workflows/money-path-audit.yml',
-    '.github/workflows/money-path-check.yml',
-    'CHANGELOG.md',
-    'tests/moneyPathClassifier.test.js',
-  ],
-  priorReportsText: '(none — first shadow run on this PR)',
-}
-const pr = (args && args.prNumber) ? args : DEFAULT_TARGET
-const repo = pr.repo || 'RosetoLabs/dropp-backend'
+// args binds when the Workflow tool's `args` field is set. EDM-626 2b dry-run
+// (11/07) found the previous DEFAULT_TARGET fallback pattern actively dangerous:
+// when `args` failed to bind (a real, observed failure mode — args arrived
+// undefined on two separate manual-trigger invocations), the workflow silently
+// substituted a hardcoded PR and produced a plausible-looking report against the
+// WRONG target. Silent-wrong-target is worse than fail-closed: a human could read
+// that report believing it covered the PR they cared about. No more default target
+// — a missing/invalid prNumber now fails closed, same as the explicit-null case
+// below always has.
+const pr = args || {}
+const repo = pr.repo || null
 const prNumber = pr.prNumber || null
 const previewUrl = pr.previewUrl || null
 const changedFiles = pr.changedFiles || []
 const priorReportsText = pr.priorReportsText || '(none — first run on this PR)'
+
+if (!repo) {
+  log('FAIL-CLOSED: no repo supplied (args did not bind, or repo missing) → cannot verify → human review required.')
+  return { shadow: true, overall_verdict: 'needs-human-review', reason: 'no repo specified (fail-closed)' }
+}
 
 // EDM-626 2b: this QA agent's own identity + the id of whatever built the PR.
 // The Routine passes builder_id from the PR's author-agent tag. qa_agent_id is
