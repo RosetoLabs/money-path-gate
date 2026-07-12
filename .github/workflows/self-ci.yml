@@ -23,3 +23,23 @@ jobs:
           node-version: "20"
       - name: Run tests
         run: node --test test/*.test.mjs
+
+  # EDM-746: agents/ is the QA-shadow pair's runtime mirror (the claude.ai/code
+  # Routine clones this repo and runs agents/qa-pair-workflow.js — see
+  # agents/README.md). A broken no-self-QA gate, fail-closed path, or re-check
+  # synthesis here is a silent-wrong-verdict risk on every Dropp repo's PRs, so
+  # it gets the same required-check treatment as the classifier above. Separate
+  # job (not folded into the "test" job) so a failure here is attributable to
+  # the agent doctrine specifically, not the money-path classifier.
+  agents-test:
+    name: agent doctrine test suite (qa-pair-workflow.js)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run agent doctrine tests
+        working-directory: agents
+        run: node --test test/*.test.mjs
