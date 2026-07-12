@@ -1,6 +1,6 @@
 # Dropp Agentic QA Pair (EDM-612 / EDM-626 2b)
 
-> **Where this lives.** This `agents/` subdir is the **runtime mirror** — the files the claude.ai/code Routine clones at run time (the Routine sandbox has no access to a developer's `~/dex/`). The **canonical dev copy** lives at `~/dex/04-Projects/dropp-ai-strategy/agent-doctrine/agents/` (registry, tests, golden set, agreement-log dev copy, backfill script). Edits should land in `~/dex` first, then PR'd into this mirror. Keep these in sync.
+> **Where this lives.** This `agents/` subdir is the **runtime mirror** — the files the claude.ai/code Routine clones at run time (the Routine sandbox has no access to a developer's `~/dex/`). The **canonical dev copy** lives at `~/dex/04-Projects/dropp-ai-strategy/agent-doctrine/agents/` (registry, agreement-log dev copy). Edits should land in `~/dex` first, then PR'd into this mirror. Keep these in sync. **Tests + golden-set now live in BOTH places** (EDM-746) — the mirror's copy is what CI (`.github/workflows/self-ci.yml`, `agents-test` job) actually runs on every push/PR, since `qa-pair-workflow.js` only ever executes from this repo, never from `~/dex`.
 
 The QA verifier + adversary that prepares a PR's dogfood gate. **Agents prepare; humans merge. Money-path always gets a human (G2).** Runs **across all Dropp repos** (frontend/backend/terminals).
 
@@ -15,7 +15,7 @@ The QA verifier + adversary that prepares a PR's dogfood gate. **Agents prepare;
 | `record-human-verdict.mjs` | Backfill a roster human's own dogfood verdict + compute agreement. `node record-human-verdict.mjs <repo> <pr> <pass\|needs-human-review\|failed>` |
 | `golden-set/cases.jsonl` | Known-verdict PRs (anchor: dropp-frontend #36). |
 | `golden-set/run-golden-set.mjs` | Assertion harness. `--validate` (plain node) checks cases; full run executes in the nightly Routine. |
-| `test/*.test.mjs` | node:test. 21 cases: no-self-QA gate, backfill, agreement summary, golden-set logic. |
+| `test/*.test.mjs` | node:test. 44 cases: no-self-QA gate, backfill, agreement summary, golden-set logic, EDM-746 re-check synthesis + is_recheck propagation + error-message guards. Runs in CI on every push/PR (`self-ci.yml` → `agents-test` job). |
 | `REGISTRY.md` | Agent registry + graduation gate. |
 
 ## How it runs (2b shadow)
