@@ -43,6 +43,19 @@ export const meta = {
 // that report believing it covered the PR they cared about. No more default target
 // — a missing/invalid prNumber now fails closed, same as the explicit-null case
 // below always has.
+// EDM-746 DIAGNOSTIC (option 1, 12/07): the "args doesn't bind" failure is so
+// far INFERRED from behaviour (29ms exit, 0 agents), never confirmed from the
+// raw value. Capture exactly what `args` is on entry so the next real fire tells
+// us definitively: arrives empty/undefined → genuine platform bug (Anthropic's);
+// arrives populated-but-wrong-shape → our bug (a caller/agent construction error
+// we can fix ourselves). `args_seen` is threaded into every fail-closed return
+// below so the diagnostic survives into the Linear log even if the raw log() line
+// isn't retrievable. Cheap, one-time-useful; remove once root cause is confirmed.
+const ARGS_TYPE = typeof args
+const ARGS_KEYS = (args && typeof args === 'object') ? Object.keys(args) : []
+const ARGS_SEEN = `args typeof=${ARGS_TYPE}, isArray=${Array.isArray(args)}, keys=[${ARGS_KEYS.join(',')}]`
+log(`EDM-746 DIAGNOSTIC — ${ARGS_SEEN}`)
+
 const pr = args || {}
 const repo = pr.repo || null
 const prNumber = pr.prNumber || null
@@ -57,8 +70,8 @@ const priorReportsText = pr.priorReportsText || '(none — first run on this PR)
 const priorAdversaryFindings = Array.isArray(pr.priorAdversaryFindings) ? pr.priorAdversaryFindings : null
 
 if (!repo) {
-  log('FAIL-CLOSED: no repo supplied (args did not bind, or repo missing) → cannot verify → human review required.')
-  return { shadow: true, is_recheck: !!priorAdversaryFindings, overall_verdict: 'needs-human-review', reason: 'no repo specified (fail-closed)' }
+  log(`FAIL-CLOSED: no repo supplied (args did not bind, or repo missing) → cannot verify → human review required. [${ARGS_SEEN}]`)
+  return { shadow: true, is_recheck: !!priorAdversaryFindings, overall_verdict: 'needs-human-review', reason: `no repo specified (fail-closed) — ${ARGS_SEEN}`, args_seen: ARGS_SEEN }
 }
 
 // EDM-626 2b: this QA agent's own identity + the id of whatever built the PR.
@@ -68,8 +81,34 @@ const QA_AGENT_ID = 'dropp-qa-pair'
 const builderId = (pr.builder_id || pr.builderId || '').trim()
 
 if (!prNumber) {
-  log('FAIL-CLOSED: no prNumber supplied → cannot verify → human review required.')
-  return { shadow: true, is_recheck: !!priorAdversaryFindings, overall_verdict: 'needs-human-review', reason: 'no PR specified (fail-closed)' }
+  log(`FAIL-CLOSED: no prNumber supplied → cannot verify → human review required. [${ARGS_SEEN}]`)
+  return { shadow: true, is_recheck: !!priorAdversaryFindings, overall_verdict: 'needs-human-review', reason: `no PR specified (fail-closed) — ${ARGS_SEEN}`, args_seen: ARGS_SEEN }
+}
+
+// ── EDM-746 (option 2): workaround-integrity guard (fail-closed) ──
+// The standing Routine workaround for the args-binding platform bug has the agent
+// hand-write a one-off copy of this script with the resolved values inlined as
+// literals. That hand-substitution has its own failure modes the truthy checks
+// above don't catch: an unsubstituted `<prNumber>`/`<owner>` placeholder left in
+// the template, or a prNumber inlined as a non-numeric string. Running against a
+// placeholder is the same silent-wrong-target class EDM-743 was — so validate the
+// SHAPE, not just presence, before spending any agent budget. Positive checks:
+//   - repo must be "owner/name", no angle-bracket placeholder residue
+//   - prNumber must be a real positive integer (accept numeric strings, reject
+//     "<prNumber>" or NaN)
+const hasPlaceholder = (v) => typeof v === 'string' && /<[^>]+>/.test(v)
+const repoWellFormed = typeof repo === 'string' && /^[^/\s<>]+\/[^/\s<>]+$/.test(repo)
+const prNumeric = Number(prNumber)
+const prWellFormed = Number.isInteger(prNumeric) && prNumeric > 0
+if (hasPlaceholder(repo) || hasPlaceholder(String(prNumber)) || !repoWellFormed || !prWellFormed) {
+  const detail = `repo=${JSON.stringify(repo)}, prNumber=${JSON.stringify(prNumber)}`
+  log(`FAIL-CLOSED: workaround-integrity check failed (unsubstituted placeholder or malformed value from the one-off-script inlining) → ${detail} → human review required.`)
+  return {
+    shadow: true, is_recheck: !!priorAdversaryFindings,
+    overall_verdict: 'needs-human-review',
+    reason: `workaround-integrity fail-closed: malformed inlined value — ${detail}`,
+    args_seen: ARGS_SEEN,
+  }
 }
 
 // ── EDM-626 2b: No-self-QA invariant (CRITICAL, fail-closed) ──

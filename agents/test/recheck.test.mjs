@@ -267,3 +267,67 @@ test('REGRESSION (outside-voice finding 3): safeErrorMessage handles a string re
 test('REGRESSION (outside-voice finding 3): safeErrorMessage handles undefined rejection, never crashes', () => {
   assert.strictEqual(safeErrorMessage(undefined), 'undefined');
 });
+
+// ---- EDM-746 option 2: workaround-integrity guard ----
+// Mirror of qa-pair-workflow.js's placeholder/shape validation (the guard that
+// fires when the one-off-script workaround inlines a malformed literal). Same
+// mirror-function pattern as the rest of this file. This guard is fail-closed
+// logic on the money path, so it must be tested.
+
+function workaroundIntegrityOk(repo, prNumber) {
+  const hasPlaceholder = (v) => typeof v === 'string' && /<[^>]+>/.test(v);
+  const repoWellFormed = typeof repo === 'string' && /^[^/\s<>]+\/[^/\s<>]+$/.test(repo);
+  const prNumeric = Number(prNumber);
+  const prWellFormed = Number.isInteger(prNumeric) && prNumeric > 0;
+  return !(hasPlaceholder(repo) || hasPlaceholder(String(prNumber)) || !repoWellFormed || !prWellFormed);
+}
+
+test('workaround-integrity: well-formed repo + numeric prNumber passes', () => {
+  assert.strictEqual(workaroundIntegrityOk('RosetoLabs/dropp-backend', 78), true);
+});
+
+test('workaround-integrity: numeric-STRING prNumber passes (agent may inline it as a string)', () => {
+  assert.strictEqual(workaroundIntegrityOk('RosetoLabs/dropp-backend', '78'), true);
+});
+
+test('workaround-integrity: unsubstituted <prNumber> placeholder FAILS closed', () => {
+  assert.strictEqual(workaroundIntegrityOk('RosetoLabs/dropp-backend', '<prNumber>'), false);
+});
+
+test('workaround-integrity: unsubstituted <owner>/<repo> placeholder FAILS closed', () => {
+  assert.strictEqual(workaroundIntegrityOk('<owner>/<repo>', 78), false);
+});
+
+test('workaround-integrity: repo missing the owner/name slash FAILS closed', () => {
+  assert.strictEqual(workaroundIntegrityOk('dropp-backend', 78), false);
+});
+
+test('workaround-integrity: non-numeric prNumber FAILS closed', () => {
+  assert.strictEqual(workaroundIntegrityOk('RosetoLabs/dropp-backend', 'seventy-eight'), false);
+});
+
+test('workaround-integrity: zero / negative prNumber FAILS closed', () => {
+  assert.strictEqual(workaroundIntegrityOk('RosetoLabs/dropp-backend', 0), false);
+  assert.strictEqual(workaroundIntegrityOk('RosetoLabs/dropp-backend', -1), false);
+});
+
+// ---- EDM-746 option 1: args diagnostic ----
+// Mirror of the ARGS_SEEN construction. Confirms the diagnostic string
+// correctly distinguishes empty-args (platform bug) from populated-args (our bug).
+
+function argsSeen(args) {
+  const t = typeof args;
+  const keys = (args && typeof args === 'object') ? Object.keys(args) : [];
+  return `args typeof=${t}, isArray=${Array.isArray(args)}, keys=[${keys.join(',')}]`;
+}
+
+test('args diagnostic: undefined args (platform-bug signature) renders distinctly', () => {
+  assert.strictEqual(argsSeen(undefined), 'args typeof=undefined, isArray=false, keys=[]');
+});
+
+test('args diagnostic: populated args (our-bug signature) lists the keys', () => {
+  assert.strictEqual(
+    argsSeen({ repo: 'R/f', prNumber: 78 }),
+    'args typeof=object, isArray=false, keys=[repo,prNumber]'
+  );
+});
