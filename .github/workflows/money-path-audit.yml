@@ -23,6 +23,11 @@ on:
         required: false
         type: string
         default: ''
+      file_issues:
+        description: "Open a GitHub issue for each finding. Default true (unchanged). Set false when the repo's issues are mirrored into an issue tracker with a seat/volume limit — the Slack alert still fires, so no signal is lost."
+        required: false
+        type: boolean
+        default: true
     secrets:
       slack_webhook:
         required: false
@@ -132,9 +137,13 @@ jobs:
               + `### Actions\n1. Confirm whether it was actually reviewed (trailer may be forgotten).\n`
               + `2. If NOT: review post-hoc; assess revert risk.\n`
               + `3. **EDM-612 "first auditor catch" trip-wire** — consider GitHub Team for real branch protection.`;
-            await github.rest.issues.create({
-              owner: context.repo.owner, repo: context.repo.repo, title, body, labels: ['money-path-audit'],
-            });
+            if (${{ inputs.file_issues }}) {
+              await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo, title, body, labels: ['money-path-audit'],
+              });
+            } else {
+              core.info('file_issues=false — GitHub issue skipped; Slack alert still sent.');
+            }
             const hook = process.env.SLACK_WEBHOOK;
             if (hook) {
               const payload = { text: `:rotating_light: *Money-path merged without review* — ${url}\n${reason}\nNo \`dogfooded-by:\` trailer. Issue opened. (EDM-612 auditor)` };
@@ -149,12 +158,25 @@ jobs:
 
       - name: Alert on new unlisted money-bearing dir
         if: steps.newdir.outputs.unlisted != ''
+        env:
+          SLACK_WEBHOOK: ${{ secrets.slack_webhook }}
         uses: actions/github-script@v7
         with:
           script: |
             const dirs = ${{ toJSON(steps.newdir.outputs.unlisted) }};
             const sha = context.sha;
             const url = `https://github.com/${context.repo.owner}/${context.repo.repo}/commit/${sha}`;
+            // This finding had NO Slack path before file_issues existed. Adding one
+            // first, so turning issues off cannot silently drop the only signal.
+            const hook = process.env.SLACK_WEBHOOK;
+            if (hook) {
+              await fetch(hook, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ text: `:new: *New money-bearing dir not in CODEOWNERS* — ${url}\n\`${dirs}\`\nAdd to the MONEYPATH block if it handles money.` }) });
+            }
+            if (!${{ inputs.file_issues }}) {
+              core.info('file_issues=false — GitHub issue skipped; Slack alert sent above.');
+              return;
+            }
             await github.rest.issues.create({
               owner: context.repo.owner, repo: context.repo.repo,
               title: `[money-path audit] New dir(s) not in CODEOWNERS: ${dirs}`,
